@@ -89,19 +89,42 @@ class TraversalBudgetTest extends TestCase
         $this->assertSame(['rows' => $rows], Scrubber::processMessage(['rows' => $rows]));
     }
 
-    public function test_tens_of_thousands_of_redacted_keys_are_numbered_quickly(): void
+    public function test_tens_of_thousands_of_redacted_keys_are_numbered_in_linear_time(): void
+    {
+        // One cheap pattern, so numbering, not scanning, decides the cost.
+        // Time is compared across sizes, not against a clock: four times the
+        // keys takes about four times as long when numbering is linear, and
+        // about sixteen times when each key searches from #2 again.
+        config()->set('scrubber.regex_loader', ['EmailAddress']);
+        $this->app->forgetScopedInstances();
+        Scrubber::processMessage(['warm' => 'up']);
+
+        $small = $this->fastestNumbering(10000);
+        $large = $this->fastestNumbering(40000);
+
+        $this->assertLessThan(8.0, $large / $small, "10,000 keys took {$small}s and 40,000 took {$large}s.");
+    }
+
+    /**
+     * The fastest of three runs that redact $count keys to the same marker.
+     */
+    private function fastestNumbering(int $count): float
     {
         $content = [];
-        for ($i = 0; $i < 20000; $i++) {
+        for ($i = 0; $i < $count; $i++) {
             $content["u{$i}@example.com"] = 1;
         }
 
-        $start = microtime(true);
-        $scrubbed = Scrubber::processMessage($content);
-        $elapsed = microtime(true) - $start;
+        $fastest = INF;
+        for ($run = 0; $run < 3; $run++) {
+            $start = hrtime(true);
+            $scrubbed = Scrubber::processMessage($content);
+            $fastest = min($fastest, (hrtime(true) - $start) / 1e9);
 
-        $this->assertCount(20000, $scrubbed);
-        $this->assertArrayHasKey('**redacted**#20000', $scrubbed);
-        $this->assertLessThan(3.0, $elapsed, "Took {$elapsed}s.");
+            $this->assertCount($count, $scrubbed);
+            $this->assertArrayHasKey("**redacted**#{$count}", $scrubbed);
+        }
+
+        return $fastest;
     }
 }
