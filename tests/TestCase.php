@@ -5,10 +5,16 @@ namespace YorCreative\Scrubber\Tests;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Monolog\Handler\TestHandler;
 use Monolog\LogRecord;
 use YorCreative\Scrubber\Clients\GitLabClient;
+use YorCreative\Scrubber\Handlers\ScrubberTap;
 use YorCreative\Scrubber\ScrubberServiceProvider;
+use YorCreative\Scrubber\Services\ScrubberService;
+use YorCreative\Scrubber\Services\SecretService;
+use YorCreative\Scrubber\Strategies\RegexLoader\Loaders\SecretLoader;
 use YorCreative\Scrubber\Support\LogRecordFactory;
 
 class TestCase extends \Orchestra\Testbench\TestCase
@@ -20,6 +26,12 @@ class TestCase extends \Orchestra\Testbench\TestCase
     protected function setUp(): void
     {
         parent::setUp();
+
+        // Process-wide state that would otherwise carry from one test to the next.
+        SecretLoader::resetBackoff();
+        ScrubberService::resetPatternFailures();
+        SecretService::discardWarnings();
+        SecretService::resetWarnings();
 
         $this->record = [
             'message' => 'hello, world.',
@@ -59,6 +71,26 @@ class TestCase extends \Orchestra\Testbench\TestCase
         }
 
         return file_get_contents(__DIR__.'/Mocks/'.$filename);
+    }
+
+    /**
+     * Route the default log channel through a TestHandler with the given taps
+     * and logger-level processors, and return the handler so tests can read
+     * the records that were actually emitted.
+     */
+    protected function scrubbedLogChannel(array $taps = [ScrubberTap::class], array $processors = []): TestHandler
+    {
+        config()->set('logging.channels.scrubbed', [
+            'driver' => 'monolog',
+            'handler' => TestHandler::class,
+            'tap' => $taps,
+            'processors' => $processors,
+        ]);
+        config()->set('logging.default', 'scrubbed');
+
+        Log::forgetChannel('scrubbed');
+
+        return Log::channel('scrubbed')->getLogger()->getHandlers()[0];
     }
 
     protected function getTestLogRecord(\DateTimeImmutable $datetime, string $message, array $context): LogRecord

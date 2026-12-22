@@ -12,8 +12,19 @@ class AwsSecretsManagerClient
 {
     protected object $client;
 
-    public function __construct()
+    /**
+     * @param  object|null  $client  a stand-in for the SDK client, for tests
+     *                               that cannot install the SDK; omitted, the
+     *                               SDK's own client is built from config
+     */
+    public function __construct(?object $client = null)
     {
+        if ($client !== null) {
+            $this->client = $client;
+
+            return;
+        }
+
         if (! class_exists(SecretsManagerClient::class)) {
             throw MissingDependencyException::forPackage('aws/aws-sdk-php', 'AWS Secrets Manager');
         }
@@ -75,12 +86,10 @@ class AwsSecretsManagerClient
             $secretValue = $result->get('SecretString');
             if ($secretValue === null) {
                 $binaryData = $result->get('SecretBinary');
-                if ($binaryData !== null) {
-                    $decoded = base64_decode($binaryData);
-                    $secretValue = $decoded !== false ? $decoded : '';
-                } else {
-                    $secretValue = '';
-                }
+                // The SDK's response parser has already base64-decoded this
+                // blob; decoding again corrupts the bytes. Null when the answer
+                // held neither, which the provider reports.
+                $secretValue = $binaryData === null ? null : (string) $binaryData;
             }
 
             return [

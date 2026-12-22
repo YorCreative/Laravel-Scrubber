@@ -4,11 +4,13 @@ namespace YorCreative\Scrubber\Strategies\TapLoader\Loaders;
 
 use Illuminate\Config\Repository;
 use Illuminate\Support\Facades\Config;
-use YorCreative\Scrubber\Handlers\ScrubberTap;
+use YorCreative\Scrubber\Strategies\TapLoader\Concerns\InstallsScrubberTap;
 use YorCreative\Scrubber\Strategies\TapLoader\TapLoaderInterface;
 
 class SpecificChannel implements TapLoaderInterface
 {
+    use InstallsScrubberTap;
+
     public function canLoad(): bool
     {
         $channels = Config::get('scrubber.tap_channels');
@@ -25,8 +27,6 @@ class SpecificChannel implements TapLoaderInterface
     {
         $key = Config::get('scrubber.tap_channels')[0];
 
-        $config->set("logging.channels.$key.tap", [
-            ScrubberTap::class,
-        ]);
+        $this->installTap($config, $key);
     }
 }

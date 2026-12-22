@@ -3,11 +3,13 @@
 namespace YorCreative\Scrubber\Tests\Unit\SecretManager\Providers;
 
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
 use Mockery;
 use PHPUnit\Framework\Attributes\Group;
 use YorCreative\Scrubber\Clients\AwsSecretsManagerClient;
 use YorCreative\Scrubber\SecretManager\Providers\AwsSecretsManager;
 use YorCreative\Scrubber\SecretManager\Secret;
+use YorCreative\Scrubber\SecretManager\SecretManager;
 use YorCreative\Scrubber\Tests\TestCase;
 
 #[Group('AwsSecretsManager')]
@@ -90,7 +92,7 @@ class AwsSecretsManagerTest extends TestCase
 
         $secrets = AwsSecretsManager::getAllSecrets();
 
-        $this->assertCount(2, $secrets);
+        $this->assertCount(3, $secrets);
 
         $keys = $secrets->map(fn ($s) => $s->getKey())->toArray();
         $this->assertContains('prod/db-creds.username', $keys);
@@ -162,7 +164,7 @@ class AwsSecretsManagerTest extends TestCase
 
         $secrets = AwsSecretsManager::getAllSecrets();
 
-        $this->assertCount(3, $secrets);
+        $this->assertCount(4, $secrets);
 
         $keys = $secrets->map(fn ($s) => $s->getKey())->toArray();
         $this->assertContains('db-config.host', $keys);
@@ -191,7 +193,62 @@ class AwsSecretsManagerTest extends TestCase
 
         $secrets = AwsSecretsManager::getAllSecrets();
 
-        $this->assertCount(1, $secrets);
+        $this->assertCount(2, $secrets);
         $this->assertEquals('feature-flags.api_key', $secrets->first()->getKey());
+    }
+
+    public function test_it_warns_and_continues_on_individual_secret_failures()
+    {
+        Log::spy();
+        $mockClient = Mockery::mock(AwsSecretsManagerClient::class);
+        $mockClient->shouldReceive('listSecrets')->andReturn([['Name' => 'good-secret'], ['Name' => 'bad-secret']]);
+        $mockClient->shouldReceive('getSecretValue')->with('good-secret')->andReturn(['name' => 'good-secret', 'value' => 'good_value']);
+        $mockClient->shouldReceive('getSecretValue')->with('bad-secret')->andThrow(new \Exception('Access denied'));
+        $this->instance(AwsSecretsManagerClient::class, $mockClient);
+
+        $this->assertCount(1, AwsSecretsManager::getAllSecrets());
+        Log::shouldHaveReceived('warning')->once()->withArgs(
+            fn (string $message) => str_contains($message, "secret 'bad-secret' from provider aws") && str_contains($message, 'Exception') && ! str_contains($message, 'Access denied')
+        );
+    }
+
+    public function test_it_warns_and_continues_on_explicit_key_failures()
+    {
+        Log::spy();
+        config()->set('scrubber.secret_manager.providers.aws.keys', ['good-secret', 'bad-secret']);
+        $mockClient = Mockery::mock(AwsSecretsManagerClient::class);
+        $mockClient->shouldReceive('getSecretValue')->with('good-secret')->andReturn(['name' => 'good-secret', 'value' => 'good_value']);
+        $mockClient->shouldReceive('getSecretValue')->with('bad-secret')->andThrow(new \Exception('Access denied'));
+        $this->instance(AwsSecretsManagerClient::class, $mockClient);
+
+        $this->assertCount(1, AwsSecretsManager::getAllSecrets());
+        Log::shouldHaveReceived('warning')->once()->withArgs(
+            fn (string $message) => str_contains($message, "secret 'bad-secret' from provider aws") && str_contains($message, 'Exception') && ! str_contains($message, 'Access denied')
+        );
+    }
+
+    public function test_it_flattens_nested_json_secrets()
+    {
+        $mockClient = Mockery::mock(AwsSecretsManagerClient::class);
+        $mockClient->shouldReceive('listSecrets')->andReturn([['Name' => 'prod/app']]);
+        $mockClient->shouldReceive('getSecretValue')
+            ->with('prod/app')
+            ->andReturn([
+                'name' => 'prod/app',
+                'value' => '{"db":{"primary":{"password":"nested-pw-6666"}},"region":"us-east-1"}',
+            ]);
+
+        $this->instance(AwsSecretsManagerClient::class, $mockClient);
+
+        $expected = ['prod/app.db.primary.password', 'prod/app.region', 'prod/app'];
+
+        $wildcard = AwsSecretsManager::getAllSecrets();
+        $this->assertSame($expected, $wildcard->map(fn ($s) => $s->getKey())->all());
+        $this->assertSame('nested-pw-6666', Secret::decrypt($wildcard->first()->getVariable()));
+
+        config()->set('scrubber.secret_manager.providers.aws.keys', ['prod/app']);
+
+        $explicit = SecretManager::getSecrets(AwsSecretsManager::class);
+        $this->assertSame($expected, $explicit->map(fn ($s) => $s->getKey())->all());
     }
 }

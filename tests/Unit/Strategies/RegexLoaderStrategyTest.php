@@ -7,6 +7,8 @@ use PHPUnit\Framework\Attributes\Group;
 use YorCreative\Scrubber\Interfaces\RegexCollectionInterface;
 use YorCreative\Scrubber\RegexCollection\GoogleApi;
 use YorCreative\Scrubber\Repositories\RegexCollection;
+use YorCreative\Scrubber\Repositories\RegexRepository;
+use YorCreative\Scrubber\Scrubber;
 use YorCreative\Scrubber\Strategies\RegexLoader\RegexLoaderStrategy;
 use YorCreative\Scrubber\Tests\TestCase;
 use YorCreative\Scrubber\Tests\Unit\Fixtures\CustomRegex;
@@ -214,5 +216,18 @@ class RegexLoaderStrategyTest extends TestCase
 
         $regexCollection = app(RegexLoaderStrategy::class)->load();
         $this->assertCount(32, $regexCollection);
+    }
+
+    /**
+     * Laravel 13 ships cache.stores.session.key as "_cache", which is no
+     * secret but matches "*key".
+     */
+    public function test_the_shipped_config_leaves_laravels_session_cache_key_alone(): void
+    {
+        Config::set('cache.stores.session.key', '_cache');
+        Config::set('scrubber', require __DIR__.'/../../../config/scrubber.php');
+        app()->forgetInstance(RegexRepository::class);
+
+        $this->assertSame('php artisan flush_cache', Scrubber::processMessage('php artisan flush_cache'));
     }
 }

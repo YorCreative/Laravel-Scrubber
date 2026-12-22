@@ -9,6 +9,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use YorCreative\Scrubber\Clients\VaultClient;
 use YorCreative\Scrubber\Exceptions\SecretProviderException;
@@ -102,7 +103,7 @@ class VaultClientTest extends TestCase
         $this->assertIsArray($secrets);
     }
 
-    public function test_list_secrets_handles_missing_keys(): void
+    public function test_list_secrets_rejects_an_answer_without_keys(): void
     {
         $mockClient = $this->createMockClient([
             new Response(200, [], json_encode([
@@ -111,9 +112,10 @@ class VaultClientTest extends TestCase
         ]);
 
         $client = new VaultClient($mockClient);
-        $secrets = $client->listSecrets();
 
-        $this->assertCount(0, $secrets);
+        $this->expectException(SecretProviderException::class);
+
+        $client->listSecrets();
     }
 
     public function test_list_secrets_throws_on_http_error(): void
@@ -316,5 +318,50 @@ class VaultClientTest extends TestCase
 
         $request = $this->requestHistory[0]['request'];
         $this->assertStringContainsString('/v1/secret/metadata/myapp/production/config', $request->getUri()->getPath());
+    }
+
+    public function test_get_secret_keeps_large_integers_as_exact_digit_strings_in_kv_v2(): void
+    {
+        $client = new VaultClient($this->createMockClient([
+            new Response(200, [], '{"data":{"data":{"id":12345678901234567890123,"port":5432},"metadata":{"version":3}}}'),
+        ]));
+
+        $secret = $client->getSecret('app');
+
+        $this->assertSame('12345678901234567890123', $secret['id']);
+        $this->assertSame(5432, $secret['port']);
+    }
+
+    public function test_get_secret_keeps_large_integers_as_exact_digit_strings_in_kv_v1(): void
+    {
+        config()->set('scrubber.secret_manager.providers.vault.version', 1);
+        $client = new VaultClient($this->createMockClient([
+            new Response(200, [], '{"data":{"id":12345678901234567890123}}'),
+        ]));
+
+        $this->assertSame(['id' => '12345678901234567890123'], $client->getSecret('app'));
+    }
+
+    #[DataProvider('specialNames')]
+    public function test_names_with_url_syntax_are_read_from_their_own_path(string $name, string $expected): void
+    {
+        $client = new VaultClient($this->createMockClient([new Response(200, [], '{"data":{"data":{"v":"x"}}}')]));
+
+        $client->getSecret($name);
+
+        $this->assertSame("http://127.0.0.1:8200/v1/secret/data/{$expected}", (string) $this->requestHistory[0]['request']->getUri());
+    }
+
+    public static function specialNames(): array
+    {
+        return [
+            'fragment' => ['app/a#b', 'app/a%23b'],
+            'query' => ['app/a?b', 'app/a%3Fb'],
+            'pinned version' => ['app/a?version=2', 'app/a?version=2'],
+            'percent' => ['50%off', '50%25off'],
+            'already encoded' => ['a%23b', 'a%23b'],
+            'space' => ['a b', 'a%20b'],
+            'plain' => ['app/config', 'app/config'],
+        ];
     }
 }

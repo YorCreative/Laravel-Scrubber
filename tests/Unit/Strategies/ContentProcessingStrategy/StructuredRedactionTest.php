@@ -435,14 +435,16 @@ class StructuredRedactionTest extends TestCase
         $this->assertStringNotContainsString('\u0000', $encoded);
     }
 
-    public function test_a_stringable_object_still_follows_its_json_representation()
+    public function test_a_stringable_object_becomes_its_string()
     {
+        // As Monolog's NormalizerFormatter renders it: __toString() wins over
+        // the public properties when there is no JSON contract.
         $scrubbed = Scrubber::processMessage([
             'thing' => new StringableThing,
         ]);
 
         $this->assertIsArray($scrubbed);
-        $this->assertSame(['shown' => 'shown-value'], $scrubbed['thing']);
+        $this->assertSame('stringified', $scrubbed['thing']);
         $this->assertStringNotContainsString('hidden-value', json_encode($scrubbed));
     }
 
@@ -598,5 +600,23 @@ class StructuredRedactionTest extends TestCase
         $this->assertSame(Level::Warning, $scrubbed->level);
         $this->assertSame(['extra_key' => 'extra_value'], $scrubbed->extra);
         $this->assertStringNotContainsString('sk_live_EXAMPLENOTAREAL01', $scrubbed->message);
+    }
+
+    /**
+     * A position in a list is not data, even when a secret is "12".
+     */
+    public function test_a_list_stays_a_list(): void
+    {
+        config()->set('app.pool_token', '12');
+        config()->set('scrubber.config_loader', ['app.pool_token']);
+        config()->set('scrubber.config_loader_min_length', 0);
+        app()->forgetInstance(RegexRepository::class);
+
+        $list = array_fill(0, 15, 'x');
+
+        $this->assertSame(
+            ['list' => $list, 'map' => ['**redacted**' => 'a', 5 => 'b']],
+            Scrubber::processMessage(['list' => $list, 'map' => [12 => 'a', 5 => 'b']])
+        );
     }
 }

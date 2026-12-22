@@ -136,6 +136,26 @@ class GoogleSecretManagerClientTest extends TestCase
         $this->assertCount(0, $secrets);
     }
 
+    public function test_list_secrets_keeps_a_row_without_a_usable_name_unnamed(): void
+    {
+        // The provider decides what an unusable row means; the listing keeps
+        // its place so the rows around it still load.
+        $mockClient = $this->createMockClient([
+            new Response(200, [], json_encode(['secrets' => [
+                ['name' => 'projects/test-project/secrets/first'],
+                ['labels' => ['note' => 'raw-row-sentinel-8e2f']],
+                'raw-row-sentinel-8e2f',
+                ['name' => ['raw-row-sentinel-8e2f']],
+                ['name' => 'projects/test-project/secrets/last'],
+            ]])),
+        ]);
+
+        $secrets = (new GoogleSecretManagerClient($mockClient))->listSecrets();
+
+        $this->assertSame(['first', null, null, null, 'last'], array_column($secrets, 'name'));
+        $this->assertStringNotContainsString('raw-row-sentinel-8e2f', json_encode($secrets));
+    }
+
     public function test_list_secrets_throws_on_http_error(): void
     {
         $mockClient = $this->createMockClient([
@@ -377,5 +397,29 @@ class GoogleSecretManagerClientTest extends TestCase
         $secret = $client->getSecretValue('binary-secret');
 
         $this->assertEquals($binaryData, $secret['value']);
+    }
+
+    /**
+     * The client the constructor builds, not one a test hands it: its base
+     * URI and the request paths only work together.
+     */
+    public function test_requests_go_to_the_versioned_api(): void
+    {
+        $client = new GoogleSecretManagerClient;
+        $property = new \ReflectionProperty($client, 'httpClient');
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(200, [], '{}'),
+            new Response(200, [], json_encode(['payload' => ['data' => base64_encode('v')]])),
+        ]));
+        $stack->push(Middleware::history($this->requestHistory));
+        $property->setValue($client, new Client(['handler' => $stack] + $property->getValue($client)->getConfig()));
+
+        $client->listSecrets();
+        $client->getSecretValue('db');
+
+        $this->assertSame([
+            'https://secretmanager.googleapis.com/v1/projects/test-project/secrets?pageSize=100',
+            'https://secretmanager.googleapis.com/v1/projects/test-project/secrets/db/versions/latest:access',
+        ], array_map(fn ($entry) => (string) $entry['request']->getUri(), $this->requestHistory));
     }
 }

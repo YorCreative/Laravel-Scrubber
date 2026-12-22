@@ -4,6 +4,7 @@ namespace YorCreative\Scrubber\Clients;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Exception\RequestException;
 use Illuminate\Support\Facades\Config;
 use YorCreative\Scrubber\Exceptions\SecretProviderException;
 
@@ -22,16 +23,28 @@ class GoogleSecretManagerClient
 
     protected string $accessToken;
 
-    protected const API_BASE = 'https://secretmanager.googleapis.com/v1';
+    protected const API_BASE = 'https://secretmanager.googleapis.com';
+
+    /**
+     * Part of every request path: a path starting with "/" replaces the
+     * base URI's own.
+     */
+    protected const API_VERSION = '/v1';
 
     public function __construct(?Client $httpClient = null)
     {
-        $this->projectId = Config::get('scrubber.secret_manager.providers.google.project_id', '');
+        $this->projectId = (string) Config::get('scrubber.secret_manager.providers.google.project_id');
+
+        if ($this->projectId === '') {
+            throw (new SecretProviderException('Google Cloud project not configured. Provide a project_id.'))->because('project not configured');
+        }
+
         $this->accessToken = $this->resolveAccessToken();
 
         $this->httpClient = $httpClient ?? new Client([
             'base_uri' => self::API_BASE,
             'timeout' => 30,
+            'connect_timeout' => 10,
             'headers' => [
                 'Authorization' => 'Bearer '.$this->accessToken,
                 'Content-Type' => 'application/json',
@@ -49,25 +62,40 @@ class GoogleSecretManagerClient
         try {
             $secrets = [];
             $pageToken = null;
+            $seen = [];
 
             do {
+                if ($pageToken !== null && isset($seen[$pageToken])) {
+                    throw (new SecretProviderException('Google Cloud listed the same page of secrets twice'))->because('repeated page');
+                }
+
+                $seen[(string) $pageToken] = true;
                 $query = ['pageSize' => 100];
                 if ($pageToken) {
                     $query['pageToken'] = $pageToken;
                 }
 
-                $response = $this->httpClient->get("/projects/{$this->projectId}/secrets", [
+                $response = $this->httpClient->get(self::API_VERSION."/projects/{$this->projectId}/secrets", [
                     'query' => $query,
                 ]);
                 $data = json_decode($response->getBody()->getContents(), true);
                 if (json_last_error() !== JSON_ERROR_NONE) {
-                    throw new SecretProviderException('Invalid JSON response from Google Cloud: '.json_last_error_msg());
+                    throw (new SecretProviderException('Invalid JSON response from Google Cloud: '.json_last_error_msg()))->because('invalid JSON response');
+                }
+
+                // A project without secrets is answered with {}.
+                if (! is_array($data) || isset($data['error']) || ! is_array($data['secrets'] ?? [])) {
+                    throw (new SecretProviderException('Unexpected response from Google Cloud: no list of secrets'))->because('unexpected response');
                 }
 
                 foreach ($data['secrets'] ?? [] as $secret) {
+                    // A row without a usable name keeps its place, unnamed:
+                    // the provider reports it and still loads the rows around it.
+                    $fullName = is_array($secret) && is_string($secret['name'] ?? null) ? $secret['name'] : null;
+
                     $secrets[] = [
-                        'name' => basename($secret['name']),
-                        'fullName' => $secret['name'],
+                        'name' => $fullName === null ? null : basename($fullName),
+                        'fullName' => $fullName,
                     ];
                 }
 
@@ -89,18 +117,21 @@ class GoogleSecretManagerClient
     {
         try {
             $response = $this->httpClient->get(
-                "/projects/{$this->projectId}/secrets/{$name}/versions/{$version}:access"
+                self::API_VERSION."/projects/{$this->projectId}/secrets/{$name}/versions/{$version}:access"
             );
             $data = json_decode($response->getBody()->getContents(), true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new SecretProviderException('Invalid JSON response from Google Cloud: '.json_last_error_msg());
+                throw (new SecretProviderException('Invalid JSON response from Google Cloud: '.json_last_error_msg()))->because('invalid JSON response');
             }
 
             // GCP returns base64-encoded payload
-            $value = '';
-            if (isset($data['payload']['data'])) {
-                $decoded = base64_decode($data['payload']['data']);
-                $value = $decoded !== false ? $decoded : '';
+            // GCP leaves the data of an empty secret out of its payload. Null
+            // when there is no usable payload, which the provider reports.
+            $value = null;
+            $payload = is_array($data) ? ($data['payload'] ?? null) : null;
+            if (is_array($payload) && is_string($payload['data'] ?? '')) {
+                $decoded = base64_decode($payload['data'] ?? '', true);
+                $value = $decoded !== false ? $decoded : null;
             }
 
             return [
@@ -108,8 +139,27 @@ class GoogleSecretManagerClient
                 'value' => $value,
             ];
         } catch (GuzzleException $e) {
-            throw new SecretProviderException('Failed to get Google Cloud secret: '.$e->getMessage(), 0, $e);
+            $failure = new SecretProviderException('Failed to get Google Cloud secret: '.$e->getMessage(), 0, $e);
+
+            throw self::saysNoVersion($e) ? $failure->because(SecretProviderException::NO_CURRENT_VERSION) : $failure;
         }
+    }
+
+    /**
+     * 404 for a secret without versions, and FAILED_PRECONDITION for one whose
+     * latest version is disabled or destroyed.
+     */
+    private static function saysNoVersion(GuzzleException $failure): bool
+    {
+        $response = $failure instanceof RequestException ? $failure->getResponse() : null;
+
+        if ($response?->getStatusCode() === 404) {
+            return true;
+        }
+
+        $body = $response === null ? null : json_decode((string) $response->getBody(), true);
+
+        return is_array($body) && is_array($body['error'] ?? null) && ($body['error']['status'] ?? null) === 'FAILED_PRECONDITION';
     }
 
     /**
@@ -130,10 +180,10 @@ class GoogleSecretManagerClient
             return $this->getMetadataToken();
         }
 
-        throw new SecretProviderException(
+        throw (new SecretProviderException(
             'Google Cloud Secret Manager authentication not configured. '.
             'Provide access_token or run in a GCP environment with Application Default Credentials.'
-        );
+        ))->because('authentication not configured');
     }
 
     /**
@@ -176,10 +226,10 @@ class GoogleSecretManagerClient
 
             $data = json_decode($response->getBody()->getContents(), true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new SecretProviderException('Invalid JSON response from GCP metadata server: '.json_last_error_msg());
+                throw (new SecretProviderException('Invalid JSON response from GCP metadata server: '.json_last_error_msg()))->because('invalid JSON response');
             }
             if (! isset($data['access_token'])) {
-                throw new SecretProviderException('Invalid response from GCP metadata server: missing access_token');
+                throw (new SecretProviderException('Invalid response from GCP metadata server: missing access_token'))->because('unexpected response');
             }
 
             return $data['access_token'];
