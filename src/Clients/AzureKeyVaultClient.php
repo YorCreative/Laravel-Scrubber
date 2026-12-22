@@ -27,12 +27,18 @@ class AzureKeyVaultClient
 
     public function __construct(?Client $httpClient = null)
     {
-        $this->vaultUrl = rtrim(Config::get('scrubber.secret_manager.providers.azure.vault_url', ''), '/');
+        $this->vaultUrl = rtrim((string) Config::get('scrubber.secret_manager.providers.azure.vault_url'), '/');
+
+        if ($httpClient === null && $this->vaultUrl === '') {
+            throw (new SecretProviderException('Azure Key Vault URL not configured. Provide a vault_url.'))->because('vault URL not configured');
+        }
+
         $this->accessToken = $this->resolveAccessToken();
 
         $this->httpClient = $httpClient ?? new Client([
             'base_uri' => $this->vaultUrl,
             'timeout' => 30,
+            'connect_timeout' => 10,
             'headers' => [
                 'Authorization' => 'Bearer '.$this->accessToken,
                 'Content-Type' => 'application/json',
@@ -50,26 +56,50 @@ class AzureKeyVaultClient
         try {
             $secrets = [];
             $url = '/secrets?api-version='.self::API_VERSION;
+            $seen = [];
 
             do {
+                if (isset($seen[$url])) {
+                    throw (new SecretProviderException('Azure Key Vault listed the same page of secrets twice'))->because('repeated page');
+                }
+
+                $seen[$url] = true;
                 $response = $this->httpClient->get($url);
                 $data = json_decode($response->getBody()->getContents(), true);
                 if (json_last_error() !== JSON_ERROR_NONE) {
-                    throw new SecretProviderException('Invalid JSON response from Azure Key Vault: '.json_last_error_msg());
+                    throw (new SecretProviderException('Invalid JSON response from Azure Key Vault: '.json_last_error_msg()))->because('invalid JSON response');
                 }
 
-                foreach ($data['value'] ?? [] as $secret) {
+                if (! is_array($data) || ! is_array($data['value'] ?? null)) {
+                    throw (new SecretProviderException('Unexpected response from Azure Key Vault: no list of secrets'))->because('unexpected response');
+                }
+
+                foreach ($data['value'] as $secret) {
+                    // Still listed, but its value cannot be read.
+                    if (is_array($secret) && ($secret['attributes']['enabled'] ?? null) === false) {
+                        continue;
+                    }
+
+                    // A row without a usable id keeps its place, unnamed: the
+                    // provider reports it and still loads the rows around it.
+                    $id = is_array($secret) && is_string($secret['id'] ?? null) ? $secret['id'] : null;
+
                     $secrets[] = [
-                        'name' => basename($secret['id']),
-                        'id' => $secret['id'],
+                        'name' => $id === null ? null : basename($id),
+                        'id' => $id,
                     ];
                 }
 
                 $url = $data['nextLink'] ?? null;
                 if ($url) {
                     // nextLink is a full URL, extract path and query
-                    $parsed = parse_url($url);
-                    $url = ($parsed['path'] ?? '').(isset($parsed['query']) ? '?'.$parsed['query'] : '');
+                    $parsed = is_string($url) ? parse_url($url) : null;
+
+                    if (! isset($parsed['path'])) {
+                        throw (new SecretProviderException('Azure Key Vault linked to a next page that is not a URL'))->because('invalid next page link');
+                    }
+
+                    $url = $parsed['path'].(isset($parsed['query']) ? '?'.$parsed['query'] : '');
                 }
             } while ($url);
 
@@ -91,7 +121,7 @@ class AzureKeyVaultClient
             $response = $this->httpClient->get($path.'?api-version='.self::API_VERSION);
             $data = json_decode($response->getBody()->getContents(), true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new SecretProviderException('Invalid JSON response from Azure Key Vault: '.json_last_error_msg());
+                throw (new SecretProviderException('Invalid JSON response from Azure Key Vault: '.json_last_error_msg()))->because('invalid JSON response');
             }
 
             // Extract secret name from ID URL: https://vault.azure.net/secrets/{name}/{version}
@@ -106,7 +136,8 @@ class AzureKeyVaultClient
 
             return [
                 'name' => $secretName,
-                'value' => $data['value'] ?? '',
+                // Null when the answer held none, which the provider reports.
+                'value' => $data['value'] ?? null,
             ];
         } catch (GuzzleException $e) {
             throw new SecretProviderException('Failed to get Azure Key Vault secret: '.$e->getMessage(), 0, $e);
@@ -140,10 +171,10 @@ class AzureKeyVaultClient
             return $this->getClientCredentialsToken($tenantId, $clientId, $clientSecret);
         }
 
-        throw new SecretProviderException(
+        throw (new SecretProviderException(
             'Azure Key Vault authentication not configured. '.
             'Provide access_token, managed identity, or client credentials (tenant_id, client_id, client_secret).'
-        );
+        ))->because('authentication not configured');
     }
 
     /**
@@ -210,10 +241,10 @@ class AzureKeyVaultClient
 
                 $data = json_decode($response->getBody()->getContents(), true);
                 if (json_last_error() !== JSON_ERROR_NONE) {
-                    throw new SecretProviderException('Invalid JSON response from Azure Managed Identity endpoint: '.json_last_error_msg());
+                    throw (new SecretProviderException('Invalid JSON response from Azure Managed Identity endpoint: '.json_last_error_msg()))->because('invalid JSON response');
                 }
                 if (! isset($data['access_token'])) {
-                    throw new SecretProviderException('Invalid response from Azure Managed Identity endpoint: missing access_token');
+                    throw (new SecretProviderException('Invalid response from Azure Managed Identity endpoint: missing access_token'))->because('unexpected response');
                 }
 
                 return $data['access_token'];
@@ -231,10 +262,10 @@ class AzureKeyVaultClient
 
             $data = json_decode($response->getBody()->getContents(), true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new SecretProviderException('Invalid JSON response from Azure IMDS endpoint: '.json_last_error_msg());
+                throw (new SecretProviderException('Invalid JSON response from Azure IMDS endpoint: '.json_last_error_msg()))->because('invalid JSON response');
             }
             if (! isset($data['access_token'])) {
-                throw new SecretProviderException('Invalid response from Azure IMDS endpoint: missing access_token');
+                throw (new SecretProviderException('Invalid response from Azure IMDS endpoint: missing access_token'))->because('unexpected response');
             }
 
             return $data['access_token'];
@@ -263,10 +294,10 @@ class AzureKeyVaultClient
 
             $data = json_decode($response->getBody()->getContents(), true);
             if (json_last_error() !== JSON_ERROR_NONE) {
-                throw new SecretProviderException('Invalid JSON response from Azure OAuth endpoint: '.json_last_error_msg());
+                throw (new SecretProviderException('Invalid JSON response from Azure OAuth endpoint: '.json_last_error_msg()))->because('invalid JSON response');
             }
             if (! isset($data['access_token'])) {
-                throw new SecretProviderException('Invalid response from Azure OAuth endpoint: missing access_token');
+                throw (new SecretProviderException('Invalid response from Azure OAuth endpoint: missing access_token'))->because('unexpected response');
             }
 
             return $data['access_token'];

@@ -12,7 +12,9 @@ use YorCreative\Scrubber\Clients\GoogleSecretManagerClient;
 use YorCreative\Scrubber\Clients\VaultClient;
 use YorCreative\Scrubber\Commands\MakeRegexClass;
 use YorCreative\Scrubber\Commands\ValidateRegex;
+use YorCreative\Scrubber\Exceptions\SecretProviderException;
 use YorCreative\Scrubber\Repositories\RegexRepository;
+use YorCreative\Scrubber\Services\SecretService;
 use YorCreative\Scrubber\Strategies\ContentProcessingStrategy\ContentProcessingStrategy;
 use YorCreative\Scrubber\Strategies\ContentProcessingStrategy\Handlers\ArrayContentHandler;
 use YorCreative\Scrubber\Strategies\ContentProcessingStrategy\Handlers\LogRecordContentHandler;
@@ -26,12 +28,18 @@ use YorCreative\Scrubber\Strategies\TapLoader\Loaders\MultipleChannel;
 use YorCreative\Scrubber\Strategies\TapLoader\Loaders\SpecificChannel;
 use YorCreative\Scrubber\Strategies\TapLoader\Loaders\WildCardChannel;
 use YorCreative\Scrubber\Strategies\TapLoader\TapLoaderStrategy;
+use YorCreative\Scrubber\Support\ScrubberState;
 
 class ScrubberServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
         $this->mergeConfigFrom(dirname(__DIR__, 1).'/config/scrubber.php', 'scrubber');
+
+        // Statistics and event context last one request or job: a queue
+        // worker forgets scoped instances before each job, Octane on each
+        // request.
+        $this->app->scoped(ScrubberState::class);
 
         $this->commands([
             MakeRegexClass::class,
@@ -48,8 +56,15 @@ class ScrubberServiceProvider extends ServiceProvider
         if (Config::get('scrubber.secret_manager.enabled')) {
             if (Config::get('scrubber.secret_manager.providers.gitlab.enabled')) {
                 $this->app->singleton(GitLabClient::class, function () {
+                    // Otherwise the token goes to the default host for nothing.
+                    if ((string) Config::get('scrubber.secret_manager.providers.gitlab.project_id') === '') {
+                        throw SecretProviderException::failure('gitlab', 'project not configured');
+                    }
+
                     return new GitLabClient(new Client([
                         'base_uri' => Config::get('scrubber.secret_manager.providers.gitlab.host'),
+                        'timeout' => 30,
+                        'connect_timeout' => 10,
                         'headers' => [
                             'accept' => 'application/json',
                             'content_type' => 'application/json',
@@ -72,13 +87,15 @@ class ScrubberServiceProvider extends ServiceProvider
             }
 
             if (Config::get('scrubber.secret_manager.providers.azure.enabled')) {
-                $this->app->singleton(AzureKeyVaultClient::class, function () {
+                // Holds an access token, which expires: a worker needs a new
+                // one for each job. So does the Google client.
+                $this->app->scoped(AzureKeyVaultClient::class, function () {
                     return new AzureKeyVaultClient;
                 });
             }
 
             if (Config::get('scrubber.secret_manager.providers.google.enabled')) {
-                $this->app->singleton(GoogleSecretManagerClient::class, function () {
+                $this->app->scoped(GoogleSecretManagerClient::class, function () {
                     return new GoogleSecretManagerClient;
                 });
             }
@@ -106,8 +123,28 @@ class ScrubberServiceProvider extends ServiceProvider
         $this->app->make(TapLoaderStrategy::class)->load($this->app->make('config'));
 
         $this->app->scoped(RegexRepository::class, function ($app) {
-            return new RegexRepository($app->make(RegexLoaderStrategy::class)->load());
+            try {
+                return new RegexRepository($app->make(RegexLoaderStrategy::class)->load());
+            } catch (\Throwable $e) {
+                // Something logged while secrets were loading built and cached
+                // a nested repository without them (see SecretLoader::$loading).
+                // Don't let it outlive this failed build: the next use must
+                // retry, not scrub with secrets missing.
+                $app->forgetInstance(RegexRepository::class);
+
+                // Nor may the warnings held during this build: there is no
+                // complete repository to scrub them with, and left in place
+                // they would be logged by a later build -- in a long-lived
+                // worker, during another request.
+                SecretService::discardWarnings();
+
+                throw $e;
+            }
         });
+
+        // The container caches the repository before firing this, so the
+        // held warnings are scrubbed with every secret it loaded.
+        $this->app->afterResolving(RegexRepository::class, fn () => SecretService::flushWarnings());
 
         $this->app->singleton(ContentProcessingStrategy::class, function () {
             $contentProcessingStrategy = new ContentProcessingStrategy;

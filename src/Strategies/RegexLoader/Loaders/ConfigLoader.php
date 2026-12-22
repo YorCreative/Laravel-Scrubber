@@ -5,6 +5,7 @@ namespace YorCreative\Scrubber\Strategies\RegexLoader\Loaders;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
+use YorCreative\Scrubber\Interfaces\LiteralPatternInterface;
 use YorCreative\Scrubber\Interfaces\RegexCollectionInterface;
 use YorCreative\Scrubber\Strategies\RegexLoader\LoaderInterface;
 
@@ -67,7 +68,7 @@ class ConfigLoader implements LoaderInterface
 
     protected static function generateRegexClassForConfig(string $config): RegexCollectionInterface
     {
-        $class = new class implements RegexCollectionInterface
+        $class = new class implements LiteralPatternInterface
         {
             public string $pattern;
 
@@ -89,6 +90,11 @@ class ConfigLoader implements LoaderInterface
              * value containing a regex metacharacter as failing.
              */
             public function getTestableString(): string
+            {
+                return $this->testable;
+            }
+
+            public function getLiteral(): string
             {
                 return $this->testable;
             }

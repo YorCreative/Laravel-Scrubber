@@ -3,6 +3,7 @@
 namespace YorCreative\Scrubber\Tests\Unit\SecretManager\Providers;
 
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
 use Mockery;
 use PHPUnit\Framework\Attributes\Group;
 use YorCreative\Scrubber\Clients\GoogleSecretManagerClient;
@@ -91,7 +92,7 @@ class GoogleSecretManagerTest extends TestCase
 
         $secrets = GoogleSecretManager::getAllSecrets();
 
-        $this->assertCount(2, $secrets);
+        $this->assertCount(3, $secrets);
 
         $keys = $secrets->map(fn ($s) => $s->getKey())->toArray();
         $this->assertContains('db-creds.username', $keys);
@@ -163,7 +164,7 @@ class GoogleSecretManagerTest extends TestCase
 
         $secrets = GoogleSecretManager::getAllSecrets();
 
-        $this->assertCount(3, $secrets);
+        $this->assertCount(4, $secrets);
 
         $keys = $secrets->map(fn ($s) => $s->getKey())->toArray();
         $this->assertContains('db-config.host', $keys);
@@ -192,12 +193,14 @@ class GoogleSecretManagerTest extends TestCase
 
         $secrets = GoogleSecretManager::getAllSecrets();
 
-        $this->assertCount(1, $secrets);
+        $this->assertCount(2, $secrets);
         $this->assertEquals('feature-flags.api_key', $secrets->first()->getKey());
     }
 
     public function test_it_continues_on_individual_secret_failures(): void
     {
+        Log::spy();
+
         $mockClient = Mockery::mock(GoogleSecretManagerClient::class);
         $mockClient->shouldReceive('listSecrets')
             ->once()
@@ -222,6 +225,24 @@ class GoogleSecretManagerTest extends TestCase
 
         // Should have 1 secret (the good one), not crash
         $this->assertCount(1, $secrets);
+        Log::shouldHaveReceived('warning')->once()->withArgs(
+            fn (string $message) => str_contains($message, "secret 'bad-secret' from provider google") && str_contains($message, 'Exception') && ! str_contains($message, 'Access denied')
+        );
+    }
+
+    public function test_it_warns_and_continues_on_explicit_key_failures(): void
+    {
+        Log::spy();
+        config()->set('scrubber.secret_manager.providers.google.keys', ['good-secret', 'bad-secret']);
+        $mockClient = Mockery::mock(GoogleSecretManagerClient::class);
+        $mockClient->shouldReceive('getSecretValue')->with('good-secret')->andReturn(['name' => 'good-secret', 'value' => 'good_value']);
+        $mockClient->shouldReceive('getSecretValue')->with('bad-secret')->andThrow(new \Exception('Access denied'));
+        $this->instance(GoogleSecretManagerClient::class, $mockClient);
+
+        $this->assertCount(1, GoogleSecretManager::getAllSecrets());
+        Log::shouldHaveReceived('warning')->once()->withArgs(
+            fn (string $message) => str_contains($message, "secret 'bad-secret' from provider google") && str_contains($message, 'Exception') && ! str_contains($message, 'Access denied')
+        );
     }
 
     public function test_it_handles_nested_json_secrets(): void
@@ -245,7 +266,7 @@ class GoogleSecretManagerTest extends TestCase
 
         $secrets = GoogleSecretManager::getAllSecrets();
 
-        $this->assertCount(3, $secrets);
+        $this->assertCount(4, $secrets);
 
         $keys = $secrets->map(fn ($s) => $s->getKey())->toArray();
         $this->assertContains('nested-config.database.host', $keys);

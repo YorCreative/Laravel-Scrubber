@@ -10,6 +10,7 @@ use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\TestWith;
 use YorCreative\Scrubber\Clients\AzureKeyVaultClient;
 use YorCreative\Scrubber\Exceptions\SecretProviderException;
 use YorCreative\Scrubber\Tests\TestCase;
@@ -123,16 +124,37 @@ class AzureKeyVaultClientTest extends TestCase
         $this->assertIsArray($secrets);
     }
 
-    public function test_list_secrets_handles_missing_value_key(): void
+    public function test_list_secrets_rejects_an_answer_without_a_value_list(): void
     {
         $mockClient = $this->createMockClient([
             new Response(200, [], json_encode([])), // No 'value' key
         ]);
 
         $client = new AzureKeyVaultClient($mockClient);
-        $secrets = $client->listSecrets();
 
-        $this->assertCount(0, $secrets);
+        $this->expectException(SecretProviderException::class);
+
+        $client->listSecrets();
+    }
+
+    public function test_list_secrets_keeps_a_row_without_a_usable_id_unnamed(): void
+    {
+        // The provider decides what an unusable row means; the listing keeps
+        // its place so the rows around it still load.
+        $mockClient = $this->createMockClient([
+            new Response(200, [], json_encode(['value' => [
+                ['id' => 'https://test-vault.vault.azure.net/secrets/first'],
+                ['attributes' => ['note' => 'raw-row-sentinel-8e2f']],
+                'raw-row-sentinel-8e2f',
+                ['id' => ['raw-row-sentinel-8e2f']],
+                ['id' => 'https://test-vault.vault.azure.net/secrets/last'],
+            ]])),
+        ]);
+
+        $secrets = (new AzureKeyVaultClient($mockClient))->listSecrets();
+
+        $this->assertSame(['first', null, null, null, 'last'], array_column($secrets, 'name'));
+        $this->assertStringNotContainsString('raw-row-sentinel-8e2f', json_encode($secrets));
     }
 
     public function test_list_secrets_throws_on_http_error(): void
@@ -325,5 +347,22 @@ class AzureKeyVaultClientTest extends TestCase
         $this->expectExceptionMessage('Azure Key Vault authentication not configured');
 
         new AzureKeyVaultClient;
+    }
+
+    #[TestWith(['https:///secrets?x=1'])]
+    #[TestWith(['https://example.com'])]
+    #[TestWith([['not' => 'a url']])]
+    public function test_an_unusable_next_link_is_not_the_end_of_the_list(mixed $next): void
+    {
+        $client = new AzureKeyVaultClient($this->createMockClient([
+            new Response(200, [], json_encode(['value' => [['id' => 'https://v.vault.azure.net/secrets/a']], 'nextLink' => $next])),
+        ]));
+
+        try {
+            $client->listSecrets();
+            $this->fail('Expected a SecretProviderException.');
+        } catch (SecretProviderException $e) {
+            $this->assertStringEndsWith(': invalid next page link', SecretProviderException::fromThrowable('azure', $e)->getMessage());
+        }
     }
 }

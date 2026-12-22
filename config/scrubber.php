@@ -7,14 +7,40 @@ return [
     'redaction' => '**redacted**',
 
     'secret_manager' => [
+        /**
+         * Encrypts loaded secrets in memory. Must fit the cipher. Either the
+         * raw key, or base64 with a "base64:" prefix, as Laravel writes
+         * APP_KEY.
+         */
         'key' => env('APP_KEY'),
         'cipher' => 'AES-256-CBC',
         'enabled' => false,
         /**
-         * When true, continues loading other secrets if one fails to retrieve.
-         * When false, throws an exception on the first failure.
+         * When true, a provider, key, listed secret or Vault directory that
+         * fails to load is skipped, everything else still loads, and a
+         * warning is logged. When false, the first failure (including an
+         * enabled provider that is not registered) throws a
+         * SecretProviderException from wherever the scrubber is first used,
+         * which may be inside a log call.
          */
         'continue_on_failure' => true,
+        /**
+         * With continue_on_failure false: for this many seconds after a failed
+         * load, keep throwing without calling the providers again. The timer
+         * spans requests and jobs in long-lived workers (queue:work, Horizon,
+         * Octane). PHP-FPM resets it between requests, even when reusing a
+         * worker process. 0 retries on every use.
+         */
+        'retry_after' => 30,
+        /**
+         * Minimum length, in UTF-8 characters, for a secret value to be
+         * scrubbed. The default of 0 keeps short values eligible for
+         * redaction, including with an older published config. Set a positive
+         * value to skip shorter secrets, such as the 1 in {"pool": 1}, which
+         * would otherwise redact every 1 logged. This setting is independent of
+         * config_loader_min_length. Empty and blank values never load.
+         */
+        'min_length' => 0,
         'providers' => [
             'gitlab' => [
                 /**
@@ -203,11 +229,25 @@ return [
      *  - 'livewire.release_token'
      *  - 'livewire.*'
      */
-    'config_loader_exclusions' => [],
+    'config_loader_exclusions' => [
+        'cache.stores.session.key', // "_cache" in Laravel 13, not a secret
+    ],
 
     /**
-     * Specify the channels to tap into
-     * You can use wildcards (*) to match multiple channels
+     * How many array entries, at any depth, one call scrubs before a further
+     * array or object is replaced with "[item limit reached]". It bounds the
+     * work a graph of shared objects can stand for. Strings and numbers are
+     * always kept, and exceptions up to a limit of their own. 0 removes the
+     * limit.
+     */
+    'max_items' => 100000,
+
+    /**
+     * The log channels to scrub:
+     *  - false: none (the default)
+     *  - ['*']: every channel in config/logging.php
+     *  - ['single', 'papertrail']: only the named channels
+     * The tap is added after a channel's existing taps, which keep running.
      */
     'tap_channels' => false,
 

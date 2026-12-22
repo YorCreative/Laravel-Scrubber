@@ -9,11 +9,14 @@ use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use YorCreative\Scrubber\Clients\AzureKeyVaultClient;
 use YorCreative\Scrubber\Exceptions\SecretProviderException;
+use YorCreative\Scrubber\SecretManager\Providers\Concerns\ReadsListedSecrets;
 use YorCreative\Scrubber\SecretManager\Secret;
+use YorCreative\Scrubber\SecretManager\SecretValueExtractor;
+use YorCreative\Scrubber\Services\SecretService;
 
 class AzureKeyVault implements SecretProviderInterface
 {
-    protected const MAX_RECURSION_DEPTH = 10;
+    use ReadsListedSecrets;
 
     /**
      * @throws SecretProviderException
@@ -28,6 +31,19 @@ class AzureKeyVault implements SecretProviderInterface
     }
 
     /**
+     * Every scrubbable leaf of one configured secret, flattened the same way as
+     * wildcard discovery.
+     *
+     * @throws SecretProviderException
+     * @throws ContainerExceptionInterface
+     * @throws NotFoundExceptionInterface
+     */
+    public static function getSecretsForKey(string $key): Collection
+    {
+        return self::secretsFromResponse('azure', $key, self::getClient()->getSecretValue($key));
+    }
+
+    /**
      * @throws SecretProviderException
      * @throws ContainerExceptionInterface
      * @throws NotFoundExceptionInterface
@@ -38,35 +54,24 @@ class AzureKeyVault implements SecretProviderInterface
         $keys = Config::get('scrubber.secret_manager.providers.azure.keys', ['*']);
         $secretCollection = new Collection;
 
-        $continueOnFailure = Config::get('scrubber.secret_manager.continue_on_failure', true);
-
         if (in_array('*', $keys)) {
-            $secrets = $client->listSecrets();
-
-            foreach ($secrets as $secretMetadata) {
-                try {
-                    $secretData = $client->getSecretValue($secretMetadata['name']);
-                    self::addSecretsFromValue($secretCollection, $secretData['name'], $secretData['value']);
-                } catch (Exception $e) {
-                    if (! $continueOnFailure) {
-                        throw new SecretProviderException('Failed to retrieve Azure secret: '.$e->getMessage(), 0, $e);
-                    }
-                }
-            }
+            self::readListedSecrets('azure', $client, $secretCollection);
         } else {
             foreach ($keys as $key) {
                 try {
-                    $secretData = $client->getSecretValue($key);
-                    self::addSecretsFromValue($secretCollection, $secretData['name'], $secretData['value']);
-                } catch (Exception $e) {
-                    if (! $continueOnFailure) {
-                        throw new SecretProviderException('Failed to retrieve Azure secret: '.$e->getMessage(), 0, $e);
-                    }
+                    $secretCollection->push(...self::getSecretsForKey($key)->all());
+                } catch (\Throwable $e) {
+                    SecretService::failOrWarn(SecretProviderException::fromThrowable('azure', $e, SecretProviderException::secret((string) $key), 'retrieve'));
                 }
             }
         }
 
         return $secretCollection;
+    }
+
+    protected static function listedName(mixed $row): ?string
+    {
+        return self::firstName($row, 'name');
     }
 
     /**
@@ -78,44 +83,18 @@ class AzureKeyVault implements SecretProviderInterface
     {
         try {
             return app(AzureKeyVaultClient::class);
-        } catch (Exception $exception) {
-            throw new SecretProviderException($exception->getMessage(), 0, $exception);
+        } catch (Exception $e) {
+            throw SecretProviderException::fromThrowable('azure', $e);
         }
     }
 
     protected static function addSecretsFromValue(Collection $collection, string $name, string $value): void
     {
-        if (empty($value)) {
-            return;
-        }
-
-        // Try to decode as JSON (Azure supports JSON secret values)
-        $decoded = json_decode($value, true);
-
-        if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
-            self::addSecretsFromData($collection, $name, $decoded, 0);
-        } else {
-            $collection->push(new Secret($name, $value));
-        }
+        $collection->push(...SecretValueExtractor::fromValue($name, $value)->all());
     }
 
     protected static function addSecretsFromData(Collection $collection, string $path, array $data, int $depth): void
     {
-        if ($depth >= self::MAX_RECURSION_DEPTH) {
-            return;
-        }
-
-        foreach ($data as $key => $value) {
-            $secretPath = $path.'.'.$key;
-
-            if (is_string($value) && $value !== '') {
-                $collection->push(new Secret($secretPath, $value));
-            } elseif (is_numeric($value)) {
-                $collection->push(new Secret($secretPath, (string) $value));
-            } elseif (is_array($value)) {
-                self::addSecretsFromData($collection, $secretPath, $value, $depth + 1);
-            }
-            // Skip booleans and null values
-        }
+        $collection->push(...SecretValueExtractor::fromData($path, $data, $depth)->all());
     }
 }

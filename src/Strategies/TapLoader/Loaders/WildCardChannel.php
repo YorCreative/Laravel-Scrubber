@@ -4,11 +4,13 @@ namespace YorCreative\Scrubber\Strategies\TapLoader\Loaders;
 
 use Illuminate\Config\Repository;
 use Illuminate\Support\Facades\Config;
-use YorCreative\Scrubber\Handlers\ScrubberTap;
+use YorCreative\Scrubber\Strategies\TapLoader\Concerns\InstallsScrubberTap;
 use YorCreative\Scrubber\Strategies\TapLoader\TapLoaderInterface;
 
 class WildCardChannel implements TapLoaderInterface
 {
+    use InstallsScrubberTap;
+
     public function canLoad(): bool
     {
         $channels = Config::get('scrubber.tap_channels');
@@ -24,10 +26,8 @@ class WildCardChannel implements TapLoaderInterface
     {
         $channels = $config->get('logging.channels');
 
-        foreach ($channels as $key => $channel) {
-            $config->set("logging.channels.$key.tap", [
-                ScrubberTap::class,
-            ]);
+        foreach (array_keys((array) $channels) as $key) {
+            $this->installTap($config, $key);
         }
     }
 }
